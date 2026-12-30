@@ -1,0 +1,51 @@
+[package]
+name = "browseros-ext-mcp"
+version = "0.1.0-ext-dev.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Streamable HTTP MCP server for Manifest V3 extension development and debugging on BrowserOS neo"
+
+[lib]
+name = "browseros_ext_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "browseros-ext-mcp"
+path = "src/main.rs"
+
+[dependencies]
+browseros-cdp.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+http.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+base64.workspace = true
+imagesize.workspace = true
+regex.workspace = true
+sha2.workspace = true
+rand.workspace = true
+uuid.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+url.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+png.workspace = true
+axum = { workspace = true, features = ["ws"] }
+tower.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

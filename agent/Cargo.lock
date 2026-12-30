@@ -376,6 +376,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "browseros-ext-mcp"
+version = "0.1.0-ext-dev.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "browseros-cdp",
+ "bytes",
+ "clap",
+ "flate2",
+ "futures-util",
+ "http",
+ "imagesize",
+ "png",
+ "rand 0.9.4",
+ "regex",
+ "rmcp",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "browseros-mcp"
 version = "0.1.0"
 dependencies = [
