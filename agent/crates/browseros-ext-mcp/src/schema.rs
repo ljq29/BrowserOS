@@ -93,7 +93,7 @@ pub fn all_specs() -> Vec<ToolSpec> {
             obj_schema(
                 json!({
                     "directory": s("Extension directory containing manifest.json (must be in authorized roots)."),
-                    "compareDirectory": s("Optional second extension/build directory to diff permissions and host_permissions against."),
+                    "compareDirectory": s("Optional baseline directory: addedPermissions/addedHostPermissions are present in directory but not in compareDirectory; removed* are present in compareDirectory but not in directory."),
                 }),
                 &["directory"],
             ),

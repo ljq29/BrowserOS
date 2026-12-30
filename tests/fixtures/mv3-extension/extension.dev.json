@@ -1,0 +1,8 @@
+{
+  "build": {
+    "command": "node",
+    "args": ["scripts/build.mjs"],
+    "outputDir": "dist",
+    "timeoutMs": 60000
+  }
+}

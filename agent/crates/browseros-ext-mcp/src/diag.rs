@@ -35,6 +35,7 @@ struct CaptureEntry {
     include_bodies: bool,
     max_body_bytes: usize,
     records: HashMap<String, Value>,
+    request_keys: HashMap<String, String>,
     order_keys: VecDeque<String>,
     next_order: u64,
     dropped_overflow: u64,
@@ -127,7 +128,7 @@ impl DiagService {
         let weak = Arc::downgrade(self);
         let cancel = self.cancel.clone();
         let handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
@@ -293,6 +294,7 @@ impl DiagService {
                     include_bodies,
                     max_body_bytes,
                     records: HashMap::new(),
+                    request_keys: HashMap::new(),
                     order_keys: VecDeque::new(),
                     next_order: 1,
                     dropped_overflow: 0,
@@ -467,9 +469,25 @@ impl DiagService {
         let next_cursor = requests
             .last()
             .and_then(|r| r.get("order").and_then(Value::as_u64));
+        let active_capture_targets: Vec<Value> = {
+            let routes = lock(&self.session_routes);
+            routes
+                .iter()
+                .filter(|(_, set)| set.contains(&capture_id))
+                .map(|(sid, _)| {
+                    let tid = self
+                        .cdp
+                        .target_for_session(sid)
+                        .map(|e| e.target_id)
+                        .unwrap_or_default();
+                    json!({"sessionId": sid, "targetId": tid})
+                })
+                .collect()
+        };
         Ok(json!({
             "ok": true,
             "captureId": capture_id,
+            "activeCaptureTargets": active_capture_targets,
             "running": running,
             "totalMatching": total_matching,
             "returned": requests.len(),
@@ -486,6 +504,82 @@ impl DiagService {
         let entry = self.cdp.session_for_target(&target_id).await.map_err(|e| {
             ToolError::from_anyhow("cannot attach target for metrics", &e, &self.cdp.redactor)
         })?;
+        let is_sw = entry.target_type == "service_worker";
+
+        if is_sw {
+            let heap = self
+                .cdp
+                .send_session(&entry.session_id, "Runtime.getHeapUsage", json!({}))
+                .await
+                .map_err(|e| {
+                    ToolError::from_anyhow(
+                        "Runtime.getHeapUsage failed on worker",
+                        &e,
+                        &self.cdp.redactor,
+                    )
+                })?;
+            let probe_expr = "(async () => { const t0 = performance.now(); let s = 0; for (let i = 0; i < 200000; i++) s += Math.sqrt(i); const cpuMs = performance.now() - t0; const beforeTimer = performance.now(); await new Promise(r => setTimeout(r, 0)); const timerDelayMs = performance.now() - beforeTimer; return { cpuMs, timerDelayMs, uptimeMs: beforeTimer }; })()";
+            let probe_res = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.cdp.send_session(
+                    &entry.session_id,
+                    "Runtime.evaluate",
+                    json!({"expression": probe_expr, "awaitPromise": true, "returnByValue": true}),
+                ),
+            )
+            .await;
+            let mut map = serde_json::Map::new();
+            for (src, dst) in [
+                ("usedSize", "JSHeapUsedSize"),
+                ("totalSize", "JSHeapTotalSize"),
+                ("embedderHeapUsedSize", "EmbedderHeapUsedSize"),
+                ("backingStorageSize", "BackingStorageSize"),
+            ] {
+                if let Some(v) = heap.get(src).and_then(Value::as_f64) {
+                    map.insert(dst.to_string(), json!(v));
+                }
+            }
+            if let Ok(Ok(r)) = probe_res
+                && let Some(val) = r.get("result").and_then(|x| x.get("value"))
+            {
+                if let Some(c) = val.get("cpuMs").and_then(Value::as_f64) {
+                    map.insert("ScriptBenchmarkCpuMs".to_string(), json!(c));
+                }
+                if let Some(t) = val.get("timerDelayMs").and_then(Value::as_f64) {
+                    map.insert("TimerTurnaroundMs".to_string(), json!(t));
+                }
+                if let Some(u) = val.get("uptimeMs").and_then(Value::as_f64) {
+                    map.insert("WorkerUptimeMs".to_string(), json!(u));
+                }
+            }
+            let ext_id = extension_id_from_url(&entry.url);
+            let worker = ext_id.as_deref().and_then(|id| self.cdp.worker_state(id));
+            let exceptions = self
+                .cdp
+                .exception_snapshot()
+                .into_iter()
+                .filter(|e| e.get("targetId").and_then(Value::as_str) == Some(target_id.as_str()))
+                .count();
+            return Ok(json!({
+                "ok": true,
+                "targetId": target_id,
+                "targetType": entry.target_type,
+                "url": entry.url,
+                "extensionId": ext_id,
+                "serviceWorker": true,
+                "metricsSource": "Runtime.getHeapUsage and measured script/timer probes (CDP Performance domain is not exposed on MV3 worker sessions)",
+                "metrics": Value::Object(map),
+                "worker": worker.map(|w| json!({
+                    "generation": w.generation,
+                    "restartCount": w.restart_count,
+                    "running": w.running,
+                    "attachedAtMs": w.attached_at_ms,
+                })),
+                "capturedExceptionsForTarget": exceptions,
+                "note": "LCP, CLS and paint timings are not applicable to Service Workers and are omitted.",
+            }));
+        }
+
         self.cdp
             .send_session(&entry.session_id, "Performance.enable", json!({}))
             .await
@@ -499,8 +593,6 @@ impl DiagService {
             .map_err(|e| {
                 ToolError::from_anyhow("Performance.getMetrics failed", &e, &self.cdp.redactor)
             })?;
-
-        let is_sw = entry.target_type == "service_worker";
         let mut map = serde_json::Map::new();
         if let Some(arr) = raw.get("metrics").and_then(Value::as_array) {
             for item in arr {
@@ -508,82 +600,42 @@ impl DiagService {
                     item.get("name").and_then(Value::as_str),
                     item.get("value").cloned(),
                 ) {
-                    if is_sw
-                        && matches!(
-                            name,
-                            "LargestContentfulPaint"
-                                | "LayoutShift"
-                                | "CumulativeLayoutShift"
-                                | "FirstContentfulPaint"
-                                | "FirstPaint"
-                        )
-                    {
-                        continue;
-                    }
                     map.insert(name.to_string(), value);
                 }
             }
         }
 
-        if is_sw {
-            let ext_id = extension_id_from_url(&entry.url);
-            let worker = ext_id.as_deref().and_then(|id| self.cdp.worker_state(id));
-            let exceptions = self
-                .cdp
-                .exception_snapshot()
-                .into_iter()
-                .filter(|e| e.get("targetId").and_then(Value::as_str) == Some(target_id.as_str()))
-                .count();
-            Ok(json!({
-                "ok": true,
-                "targetId": target_id,
-                "targetType": entry.target_type,
-                "url": entry.url,
-                "extensionId": ext_id,
-                "serviceWorker": true,
-                "metrics": Value::Object(map),
-                "worker": worker.map(|w| json!({
-                    "generation": w.generation,
-                    "restartCount": w.restart_count,
-                    "running": w.running,
-                    "attachedAtMs": w.attached_at_ms,
-                })),
-                "capturedExceptionsForTarget": exceptions,
-                "note": "Service Worker reports CPU, heap, task and event counters from Performance.getMetrics. LCP, CLS and paint timings do not exist for workers and are intentionally omitted.",
-            }))
-        } else {
-            let mut long_tasks = Value::Array(Vec::new());
-            if entry.target_type == "page" {
-                let expr = "new Promise((resolve) => { const out = []; try { const obs = new PerformanceObserver((list) => { for (const e of list.getEntries()) out.push({startTime: e.startTime, duration: e.duration}); }); obs.observe({type: 'longtask', buffered: true}); setTimeout(() => { obs.disconnect(); resolve(out); }, 60); } catch (e) { resolve([]); } })";
-                if let Ok(res) = tokio::time::timeout(
-                    Duration::from_millis(2000),
-                    self.cdp.send_session(
-                        &entry.session_id,
-                        "Runtime.evaluate",
-                        json!({"expression": expr, "awaitPromise": true, "returnByValue": true}),
-                    ),
-                )
-                .await
-                    && let Ok(val) = res
-                {
-                    long_tasks = val
-                        .get("result")
-                        .and_then(|r| r.get("value"))
-                        .cloned()
-                        .unwrap_or_else(|| json!([]));
-                }
+        let mut long_tasks = Value::Array(Vec::new());
+        if entry.target_type == "page" {
+            let expr = "new Promise((resolve) => { const out = []; try { const obs = new PerformanceObserver((list) => { for (const e of list.getEntries()) out.push({startTime: e.startTime, duration: e.duration}); }); obs.observe({type: 'longtask', buffered: true}); setTimeout(() => { obs.disconnect(); resolve(out); }, 60); } catch (e) { resolve([]); } })";
+            if let Ok(Ok(val)) = tokio::time::timeout(
+                Duration::from_millis(2000),
+                self.cdp.send_session(
+                    &entry.session_id,
+                    "Runtime.evaluate",
+                    json!({"expression": expr, "awaitPromise": true, "returnByValue": true}),
+                ),
+            )
+            .await
+            {
+                long_tasks = val
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
             }
-            Ok(json!({
-                "ok": true,
-                "targetId": target_id,
-                "targetType": entry.target_type,
-                "url": entry.url,
-                "extensionId": extension_id_from_url(&entry.url),
-                "serviceWorker": false,
-                "metrics": Value::Object(map),
-                "longTasks": long_tasks,
-            }))
         }
+        Ok(json!({
+            "ok": true,
+            "targetId": target_id,
+            "targetType": entry.target_type,
+            "url": entry.url,
+            "extensionId": extension_id_from_url(&entry.url),
+            "serviceWorker": false,
+            "metricsSource": "Performance.getMetrics and PerformanceObserver longtask",
+            "metrics": Value::Object(map),
+            "longTasks": long_tasks,
+        }))
     }
 
     pub async fn trace_start(&self, args: &Value) -> Result<Value, ToolError> {
@@ -649,8 +701,24 @@ impl DiagService {
         let weak_run = Arc::downgrade(&run);
         let svc_cancel = self.cancel.clone();
         let handle = tokio::spawn(async move {
+            let append_batch = |run: &Arc<TraceRun>, ev: &browseros_cdp::CdpEvent| {
+                if ev.session_id != run.session_id {
+                    return;
+                }
+                if let Some(arr) = ev.params.get("value").and_then(Value::as_array) {
+                    let mut st = lock(&run.state);
+                    for item in arr {
+                        if st.events.len() < MAX_TRACE_EVENTS {
+                            st.events.push(item.clone());
+                        } else {
+                            st.truncated = true;
+                        }
+                    }
+                }
+            };
             loop {
                 tokio::select! {
+                    biased;
                     _ = svc_cancel.cancelled() => break,
                     _ = async {
                         if let Some(r) = weak_run.upgrade() {
@@ -662,24 +730,17 @@ impl DiagService {
                     maybe_ev = data_rx.recv() => {
                         let Some(ev) = maybe_ev else { break; };
                         let Some(run) = weak_run.upgrade() else { break; };
-                        if ev.session_id != run.session_id {
-                            continue;
-                        }
-                        if let Some(arr) = ev.params.get("value").and_then(Value::as_array) {
-                            let mut st = lock(&run.state);
-                            for item in arr {
-                                if st.events.len() < MAX_TRACE_EVENTS {
-                                    st.events.push(item.clone());
-                                } else {
-                                    st.truncated = true;
-                                }
-                            }
-                        }
+                        append_batch(&run, &ev);
                     }
                     maybe_complete = complete_rx.recv() => {
                         let Some(ev) = maybe_complete else { break; };
                         let Some(run) = weak_run.upgrade() else { break; };
                         if ev.session_id == run.session_id {
+                            // Single CDP reader enqueues data before tracingComplete; drain all batches
+                            // already queued in data_rx before marking the trace complete.
+                            while let Ok(queued) = data_rx.try_recv() {
+                                append_batch(&run, &queued);
+                            }
                             let mut st = lock(&run.state);
                             st.done = true;
                             run.notify.notify_waiters();
@@ -929,12 +990,16 @@ impl DiagService {
         if request_id.is_empty() {
             return Vec::new();
         }
-        let key = format!("{}|{}", session_id.0, request_id);
+        // Ignore events arriving on sessions that have already been removed as stale locally.
         let target_entry = self.cdp.target_for_session(&session_id.0);
-        let (target_id, target_url) = target_entry
-            .as_ref()
-            .map(|e| (e.target_id.clone(), e.url.clone()))
-            .unwrap_or_else(|| (String::new(), String::new()));
+        let Some(target_entry_val) = target_entry.clone() else {
+            return Vec::new();
+        };
+        let base_key = format!("{}|{}", session_id.0, request_id);
+        let (target_id, target_url) = (
+            target_entry_val.target_id.clone(),
+            target_entry_val.url.clone(),
+        );
         let extension_id = extension_id_from_url(&target_url);
         let ts = ev
             .params
@@ -951,6 +1016,13 @@ impl DiagService {
             if !cap.running {
                 continue;
             }
+            // Same browser request may be observed by more than one session; deduplicate by requestId
+            // per capture so each network request produces one logical record.
+            let key = cap
+                .request_keys
+                .get(&request_id)
+                .cloned()
+                .unwrap_or_else(|| base_key.clone());
             match method {
                 "Network.requestWillBeSent" => {
                     let req = ev
@@ -1000,6 +1072,7 @@ impl DiagService {
                             "failed": false,
                         });
                         cap.records.insert(key.clone(), record);
+                        cap.request_keys.insert(request_id.clone(), key.clone());
                     } else if is_redirect && let Some(rec) = cap.records.get_mut(&key) {
                         let count = rec
                             .get("redirectCount")
@@ -1025,6 +1098,7 @@ impl DiagService {
                         let order = cap.next_order;
                         cap.next_order += 1;
                         cap.order_keys.push_back(key.clone());
+                        cap.request_keys.insert(request_id.clone(), key.clone());
                         cap.records.insert(
                             key.clone(),
                             json!({

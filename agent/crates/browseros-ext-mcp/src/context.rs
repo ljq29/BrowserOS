@@ -94,6 +94,44 @@ impl ContextService {
         }
         let mut targets_out = Vec::new();
         let mut content_script_contexts = Vec::new();
+        // Also include Chromium's separate `tab` UI targets (not returned by unfiltered Target.getTargets).
+        let tab_infos = self
+            .cdp
+            .root_send(
+                "Target.getTargets",
+                json!({"filter": [{"type": "tab", "exclude": false}]}),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.get("targetInfos").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        for t in tab_infos {
+            let Some(tid) = t.get("targetId").and_then(Value::as_str) else {
+                continue;
+            };
+            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+            let eid = extension_id_from_url(url);
+            if let Some(filter) = &only_extension
+                && eid.as_deref() != Some(filter.as_str())
+                && !include_host_flag(args)
+            {
+                continue;
+            }
+            targets_out.push(json!({
+                "targetId": tid,
+                "kind": "tab",
+                "cdpTargetType": "tab",
+                "url": url,
+                "title": t.get("title"),
+                "extensionId": eid,
+                "declaredPageRole": null,
+                "classificationSource": "target-filter-type-tab",
+                "attached": false,
+                "serviceWorker": null,
+                "contexts": [],
+            }));
+        }
+
         let mut isolate_ext_cache: HashMap<(String, i64), Option<String>> = HashMap::new();
 
         for info in &infos {
@@ -359,7 +397,7 @@ impl ContextService {
             .send_session(session_id, "Runtime.evaluate", params);
         tokio::time::timeout(Duration::from_millis(timeout_ms), fut)
             .await
-            .map_err(|_| ToolError::timeout("extension_evaluate", timeout_ms))?
+            .map_err(|_| ToolError::timeout("Runtime.evaluate", timeout_ms))?
             .map_err(|e| {
                 ToolError::from_anyhow(
                     "Runtime.evaluate failed (target or worker may have restarted)",
@@ -693,42 +731,56 @@ impl ContextService {
                 });
             }
         }
-        let page_file = match self.cdp.worker_session(extension_id).await {
-            Ok(sw) => {
-                let m = self
-                    .eval_in_session(
-                        &sw.session_id,
-                        None,
-                        "JSON.stringify(chrome.runtime.getManifest())",
-                        3000,
-                    )
-                    .await
-                    .ok();
-                m.and_then(|v| serde_json::from_str::<Value>(v.as_str().unwrap_or("")).ok())
-                    .map(|manifest| {
+        let page_file = {
+            let from_manifest = |manifest: &Value| {
+                manifest
+                    .get("action")
+                    .and_then(|a| a.get("default_popup"))
+                    .and_then(Value::as_str)
+                    .or_else(|| {
                         manifest
-                            .get("action")
-                            .and_then(|a| a.get("default_popup"))
+                            .get("options_ui")
+                            .and_then(|o| o.get("page"))
                             .and_then(Value::as_str)
-                            .or_else(|| {
-                                manifest
-                                    .get("options_ui")
-                                    .and_then(|o| o.get("page"))
-                                    .and_then(Value::as_str)
-                            })
-                            .or_else(|| manifest.get("options_page").and_then(Value::as_str))
-                            .or_else(|| {
-                                manifest
-                                    .get("side_panel")
-                                    .and_then(|sp| sp.get("default_path"))
-                                    .and_then(Value::as_str)
-                            })
-                            .unwrap_or("manifest.json")
-                            .to_string()
                     })
-                    .unwrap_or_else(|| "manifest.json".to_string())
+                    .or_else(|| manifest.get("options_page").and_then(Value::as_str))
+                    .or_else(|| {
+                        manifest
+                            .get("side_panel")
+                            .and_then(|sp| sp.get("default_path"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_string)
+            };
+            let mut resolved: Option<String> = None;
+            if let Ok(sw) = self.cdp.worker_session(extension_id).await
+                && let Ok(val) = self
+                    .eval_in_session(&sw.session_id, None, "chrome.runtime.getManifest()", 3000)
+                    .await
+            {
+                resolved = from_manifest(&val);
             }
-            Err(_) => "manifest.json".to_string(),
+            if resolved.is_none()
+                && let Ok(res) = self
+                    .cdp
+                    .root_send("Extensions.getExtensions", json!({}))
+                    .await
+                && let Some(ext) = res
+                    .get("extensions")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|e| e.get("id").and_then(Value::as_str) == Some(extension_id))
+                    })
+                && let Some(p) = ext.get("path").and_then(Value::as_str)
+                && let Ok(dir) = self
+                    .config
+                    .authorize_project_path(std::path::Path::new(p), true)
+                && let Some(m) = crate::project::read_manifest_value(&dir.join("manifest.json"))
+            {
+                resolved = from_manifest(&m);
+            }
+            resolved.unwrap_or_else(|| "popup.html".to_string())
         };
         let helper_url = format!("chrome-extension://{extension_id}/{page_file}");
         let tid = self
@@ -1091,4 +1143,10 @@ fn normalize_levels(levels: Vec<String>) -> Vec<String> {
             other => other.to_string(),
         })
         .collect()
+}
+
+fn include_host_flag(args: &Value) -> bool {
+    args.get("includeHostPages")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }

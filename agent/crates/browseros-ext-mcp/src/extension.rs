@@ -207,42 +207,88 @@ impl ExtensionService {
 
     pub async fn trigger_action(&self, args: &Value) -> Result<Value, ToolError> {
         let extension_id = req_str(args, "extensionId")?;
-        let targets = self.cdp.refresh_targets().await.map_err(|e| {
-            ToolError::from_anyhow("Target.getTargets failed", &e, &self.cdp.redactor)
-        })?;
-        let target_id = match opt_str(args, "targetId") {
-            Some(t) => t,
-            None => {
-                let found = targets.iter().find(|t| {
-                    let ty = t.get("type").and_then(Value::as_str).unwrap_or("");
-                    let url = t.get("url").and_then(Value::as_str).unwrap_or("");
-                    ty == "page"
-                        && !url.starts_with("chrome-extension://")
-                        && !url.starts_with("chrome://")
-                });
-                match found
-                    .and_then(|t| t.get("targetId"))
-                    .and_then(Value::as_str)
+        let tab_res = self
+            .cdp
+            .root_send(
+                "Target.getTargets",
+                json!({"filter": [{"type": "tab", "exclude": false}]}),
+            )
+            .await
+            .map_err(|e| {
+                ToolError::from_anyhow(
+                    "Target.getTargets(filter tab) failed",
+                    &e,
+                    &self.cdp.redactor,
+                )
+            })?;
+        let tab_targets: Vec<Value> = tab_res
+            .get("targetInfos")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if tab_targets.is_empty() {
+            return Err(ToolError::new(
+                "NO_TAB_TARGET",
+                "no browser tab target available to trigger extension action on",
+                404,
+            ));
+        }
+        let tab_target_id = match opt_str(args, "targetId") {
+            Some(tid) => {
+                if tab_targets
+                    .iter()
+                    .any(|t| t.get("targetId").and_then(Value::as_str) == Some(tid.as_str()))
                 {
-                    Some(id) => id.to_string(),
-                    None => self
-                        .cdp
-                        .create_target("about:blank", false, None, None)
-                        .await
-                        .map_err(|e| ToolError::new("TARGET_CREATE_FAILED", e.to_string(), 502))?,
+                    tid
+                } else {
+                    // Allow passing a page targetId that belongs to the same tab URL as a fallback.
+                    let page_targets = self.cdp.refresh_targets().await.unwrap_or_default();
+                    let page_url = page_targets
+                        .iter()
+                        .find(|t| t.get("targetId").and_then(Value::as_str) == Some(tid.as_str()))
+                        .and_then(|t| t.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let matched = tab_targets
+                        .iter()
+                        .find(|t| t.get("url").and_then(Value::as_str) == Some(page_url));
+                    match matched
+                        .and_then(|t| t.get("targetId"))
+                        .and_then(Value::as_str)
+                    {
+                        Some(t) => t.to_string(),
+                        None => {
+                            return Err(ToolError::invalid(
+                                "targetId is not a tab target; omit targetId or pass a tab target from extension_list_targets (kind='tab')",
+                            ));
+                        }
+                    }
                 }
             }
+            None => {
+                let non_ui_tab = tab_targets.iter().find(|t| {
+                    let u = t.get("url").and_then(Value::as_str).unwrap_or("");
+                    !u.starts_with("chrome-extension://") && !u.starts_with("chrome://")
+                });
+                non_ui_tab
+                    .or(tab_targets.first())
+                    .and_then(|t| t.get("targetId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            }
         };
+
         self.cdp
             .root_send(
                 "Extensions.triggerAction",
-                json!({"id": extension_id, "targetId": target_id}),
+                json!({"id": extension_id, "targetId": tab_target_id}),
             )
             .await
             .map_err(|e| {
                 ToolError::from_anyhow("Extensions.triggerAction failed", &e, &self.cdp.redactor)
             })?;
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
         let after = self.cdp.refresh_targets().await.unwrap_or_default();
         let popup_targets: Vec<Value> = after
             .iter()
@@ -265,9 +311,10 @@ impl ExtensionService {
             "ok": true,
             "triggered": true,
             "extensionId": extension_id,
-            "targetId": target_id,
+            "targetId": tab_target_id,
+            "tabTargetId": tab_target_id,
             "extensionPageTargetsAfterTrigger": popup_targets,
-            "note": "If the action declares default_popup, Chromium opens the popup UI on user-activation contexts; in headless mode Chromium may not surface a separate popup window Target. Use extension_open_page to inspect popup/options pages deterministically.",
+            "popupOpened": popup_targets.iter().any(|t| t.get("url").and_then(Value::as_str).unwrap_or("").contains("popup")),
         }))
     }
 
@@ -317,14 +364,14 @@ impl ExtensionService {
         let url = format!("chrome-extension://{extension_id}/{rel_path}");
         let width = opt_u64(args, "width").map(|v| v as u32);
         let height = opt_u64(args, "height").map(|v| v as u32);
+        let (win_w, win_h) = if mode == "window" {
+            (width.or(Some(420)), height.or(Some(600)))
+        } else {
+            (None, None)
+        };
         let target_id = self
             .cdp
-            .create_target(
-                &url,
-                mode == "window",
-                width.or(Some(420)),
-                height.or(Some(600)),
-            )
+            .create_target(&url, mode == "window", win_w, win_h)
             .await
             .map_err(|e| {
                 ToolError::from_anyhow("Target.createTarget failed", &e, &self.cdp.redactor)
@@ -523,8 +570,39 @@ pub async fn reload_extension_by_id(
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    let all_ext = cdp
+        .root_send("Extensions.getExtensions", json!({}))
+        .await
+        .map_err(|e| e.to_string())?;
+    let ext_info = all_ext
+        .get("extensions")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(extension_id))
+        })
+        .cloned()
+        .ok_or_else(|| format!("extension {extension_id} is not installed"))?;
+
+    // Extensions.loadUnpacked on the original unpacked path reloads files AND manifest.json from
+    // disk while keeping the path-derived extension ID. `chrome.runtime.reload()` alone may not
+    // re-read manifest version/permissions in current Chromium.
+    let ext_path = ext_info.get("path").and_then(Value::as_str).unwrap_or("");
     let method;
-    if let Ok(entry) = cdp.extension_page_session(extension_id).await {
+    if !ext_path.is_empty() {
+        method = "Extensions.loadUnpacked(path)";
+        let loaded = cdp
+            .root_send("Extensions.loadUnpacked", json!({"path": ext_path}))
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(new_id) = loaded.get("id").and_then(Value::as_str)
+            && new_id != extension_id
+        {
+            return Err(format!(
+                "reloading unpacked path returned different extension id ({new_id} != {extension_id})"
+            ));
+        }
+    } else if let Ok(entry) = cdp.extension_page_session(extension_id).await {
         method = "chrome.runtime.reload()";
         let _ = tokio::time::timeout(
             Duration::from_millis(2500),
@@ -540,27 +618,12 @@ pub async fn reload_extension_by_id(
         )
         .await;
     } else {
-        method = "Extensions.loadUnpacked";
-        let all = cdp
-            .root_send("Extensions.getExtensions", json!({}))
-            .await
-            .map_err(|e| e.to_string())?;
-        let path = all
-            .get("extensions")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|e| e.get("id").and_then(Value::as_str) == Some(extension_id))
-            })
-            .and_then(|e| e.get("path"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("extension {extension_id} is not installed"))?;
-        cdp.root_send("Extensions.loadUnpacked", json!({"path": path}))
-            .await
-            .map_err(|e| e.to_string())?;
+        return Err(format!(
+            "cannot reload extension {extension_id}: no unpacked path and no live context"
+        ));
     }
 
-    // Confirm the extension remains installed with the same ID (unpacked ID is path-derived).
+    // Confirm extension remains installed.
     let mut installed = false;
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -580,16 +643,39 @@ pub async fn reload_extension_by_id(
         ));
     }
 
-    // Try to wake the MV3 service worker through the standard ServiceWorker domain. Extension
-    // SWs may also start lazily on their next event; we never fake a live worker.
+    // Best-effort wake of the MV3 worker via ServiceWorker.startWorker on a page session.
     let scope_url = format!("chrome-extension://{extension_id}/");
-    let started_via_service_worker_domain = tokio::time::timeout(
-        Duration::from_secs(3),
-        cdp.root_send("ServiceWorker.startWorker", json!({"scopeURL": scope_url})),
-    )
-    .await
-    .map(|r| r.is_ok())
-    .unwrap_or(false);
+    let page_for_sw = cdp
+        .refresh_targets()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|t| {
+            t.get("type").and_then(Value::as_str) == Some("page")
+                && t.get("url").and_then(Value::as_str) == Some("about:blank")
+        })
+        .or_else(|| {
+            cdp.cached_targets()
+                .into_iter()
+                .find(|t| t.get("type").and_then(Value::as_str) == Some("page"))
+        });
+    let mut started_via_domain = false;
+    if let Some(pt) = page_for_sw
+        && let Some(ptid) = pt.get("targetId").and_then(Value::as_str)
+        && let Ok(pentry) = cdp.session_for_target(ptid).await
+    {
+        started_via_domain = tokio::time::timeout(
+            Duration::from_secs(3),
+            cdp.send_session(
+                &pentry.session_id,
+                "ServiceWorker.startWorker",
+                json!({"scopeURL": scope_url}),
+            ),
+        )
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false);
+    }
 
     tokio::time::sleep(Duration::from_millis(400)).await;
     let after_targets = cdp.refresh_targets().await.map_err(|e| e.to_string())?;
@@ -634,7 +720,7 @@ pub async fn reload_extension_by_id(
         "newTargetIds": new_ids,
         "oldServiceWorkerTargetId": old_sw_target,
         "newServiceWorkerTargetId": new_sw_target,
-        "serviceWorkerStartedByDomain": started_via_service_worker_domain,
+        "serviceWorkerStartedByDomain": started_via_domain,
         "serviceWorkerGeneration": worker.as_ref().map(|w| w.generation),
         "serviceWorkerRestartCount": worker.as_ref().map(|w| w.restart_count),
         "note": "MV3 service workers may sleep again when idle; worker sessions are tracked by extensionId + generation.",

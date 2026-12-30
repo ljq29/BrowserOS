@@ -142,7 +142,7 @@ impl StreamManager {
             "mjpegUrl": format!("{http_base}/v1/streams/{stream_id}/mjpeg"),
             "framesWsUrl": format!("{ws_base}/v1/streams/{stream_id}/frames"),
             "latestJpgUrl": format!("{http_base}/v1/streams/{stream_id}/latest.jpg"),
-            "authNote": "Pass Authorization: Bearer <token> header or append your protected ?token=<token> yourself; server URLs never embed the token.",
+            "authNote": "Pass an Authorization Bearer header or append the token query parameter yourself; server URLs never embed tokens.",
         })
     }
 
@@ -235,16 +235,37 @@ impl StreamManager {
             }
         }
 
-        let entry = self.cdp.session_for_target(&target_id).await.map_err(|e| {
-            ToolError::from_anyhow(
-                "cannot attach target for screencast",
-                &e,
-                &self.cdp.redactor,
+        // Dedicated flat session per stream: Chromium allows only one active Page.startScreencast
+        // per session, so concurrent streams on one target must use separate sessions.
+        let attach_res = self
+            .cdp
+            .root_send(
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
             )
-        })?;
+            .await
+            .map_err(|e| {
+                ToolError::from_anyhow(
+                    "cannot attach dedicated screencast session",
+                    &e,
+                    &self.cdp.redactor,
+                )
+            })?;
+        let dedicated_sid_str = attach_res
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ToolError::new(
+                    "CDP_UNEXPECTED_REPLY",
+                    "attachToTarget missing sessionId",
+                    502,
+                )
+            })?
+            .to_string();
+        let dedicated_session_id = browseros_cdp::SessionId(dedicated_sid_str);
         let _ = self
             .cdp
-            .send_session(&entry.session_id, "Page.enable", json!({}))
+            .send_session(&dedicated_session_id, "Page.enable", json!({}))
             .await;
 
         // Subscribe before Page.startScreencast so the very first frame cannot be missed.
@@ -257,7 +278,7 @@ impl StreamManager {
             "everyNthFrame": 1,
         });
         self.cdp
-            .send_session(&entry.session_id, "Page.startScreencast", start_params)
+            .send_session(&dedicated_session_id, "Page.startScreencast", start_params)
             .await
             .map_err(|e| {
                 ToolError::from_anyhow(
@@ -272,7 +293,7 @@ impl StreamManager {
         let handle = Arc::new(StreamHandle {
             stream_id: stream_id.clone(),
             target_id: target_id.clone(),
-            session_id: entry.session_id.clone(),
+            session_id: dedicated_session_id.clone(),
             target_type,
             target_url,
             extension_id,
@@ -341,7 +362,7 @@ impl StreamManager {
                     }
                     received = frame_rx.recv() => {
                         let Some(ev) = received else { break; };
-                        if ev.session_id.as_ref() != Some(&entry.session_id) {
+                        if ev.session_id.as_ref() != Some(&dedicated_session_id) {
                             continue;
                         }
                         let Some(data_b64) = ev.params.get("data").and_then(Value::as_str) else {
@@ -352,7 +373,7 @@ impl StreamManager {
                         };
                         // ACK every received frame immediately on the flat session, independent of fps throttling.
                         let ack_client = cdp_client.clone();
-                        let ack_session = entry.session_id.clone();
+                        let ack_session = dedicated_session_id.clone();
                         tokio::spawn(async move {
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(5),
@@ -408,7 +429,15 @@ impl StreamManager {
             if let Some(cdp) = weak_cdp.upgrade() {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(3),
-                    cdp.send_session(&entry.session_id, "Page.stopScreencast", json!({})),
+                    cdp.send_session(&dedicated_session_id, "Page.stopScreencast", json!({})),
+                )
+                .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    cdp.root_send(
+                        "Target.detachFromTarget",
+                        json!({"sessionId": dedicated_session_id.0}),
+                    ),
                 )
                 .await;
             }

@@ -1296,9 +1296,9 @@ pub fn validate_dir(dir: &Path, compare_dir: Option<&Path>) -> Value {
         .and_then(|p| read_manifest_value(&p));
     let permission_changes = if compare_manifest.is_some() {
         permission_diff_values(
-            Some(&manifest),
             compare_manifest.as_ref(),
-            "source vs compared manifest",
+            Some(&manifest),
+            "compareDirectory baseline vs directory candidate",
         )
     } else {
         permission_diff_values(

@@ -1,0 +1,179 @@
+name: Extension Dev MCP Build & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (default v0.1.0-ext-dev.0)'
+        required: false
+        default: 'v0.1.0-ext-dev.0'
+        type: string
+      prerelease:
+        description: 'Mark GitHub release as pre-release (published, draft=false)'
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - 'v0.1.0-ext-dev.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ext-dev-mcp-release
+  cancel-in-progress: false
+
+jobs:
+  build-test-release-windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || 'v0.1.0-ext-dev.0' }}
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout branch commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install pinned Rust 1.101.0 toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --no-self-update
+          rustup default 1.101.0
+          rustc --version
+          cargo --version
+
+      - name: Setup Node 22 for official MCP client E2E tests
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Install Bun 1.4.2 and frozen workspace dependencies (official MCP clients)
+        working-directory: agent
+        shell: pwsh
+        run: |
+          npm install -g bun@1.4.2
+          bun --version
+          bun install --frozen-lockfile --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Rust format, clippy and unit tests (openssl on PATH)
+        working-directory: agent
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\Git\usr\bin;$env:PATH"
+          openssl version
+          cargo fmt -p browseros-ext-mcp -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy -p browseros-ext-mcp --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p browseros-ext-mcp --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release Windows x64 binary
+        working-directory: agent
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p browseros-ext-mcp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download and verify BrowserOS neo for local-only E2E tests
+        working-directory: ${{ runner.temp }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\neo" | Out-Null
+          Set-Location "$env:RUNNER_TEMP\neo"
+          $url = 'https://cdn.browseros.com/releases/browserclaw/0.54.0.7/win/BrowserOS_neo_v0.54.0.7_x64_installer.exe'
+          Invoke-WebRequest -Uri $url -OutFile neo.exe
+          $hash = (Get-FileHash neo.exe -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne '0d778c52c209c37d24f15c0338d7016e69999651b99944e4db50b98cbc57f418') {
+            throw "Unexpected BrowserOS neo installer SHA256: $hash"
+          }
+          7z e -tPE -r -y neo.exe CHROME.PACKED.7Z | Out-Null
+          if ($LASTEXITCODE) { throw 'Cannot extract CHROME.PACKED.7Z' }
+          7z x -y CHROME.PACKED.7Z | Out-Null
+          if ($LASTEXITCODE) { throw 'Cannot unpack CHROME.PACKED.7Z' }
+          7z x -y chrome.7z | Out-Null
+          if ($LASTEXITCODE) { throw 'Cannot unpack chrome.7z' }
+          if (-not (Test-Path "$env:RUNNER_TEMP\neo\Chrome-bin\chrome.exe")) {
+            throw 'Extracted chrome.exe not found at expected path'
+          }
+
+      - name: Package release ZIP, SBOM and metadata
+        shell: pwsh
+        run: |
+          node tests/extension-dev-mcp/package-release.mjs `
+            --exe "agent\target\x86_64-pc-windows-msvc\release\browseros-ext-mcp.exe" `
+            --out-dir "dist\release" `
+            --version "$env:RELEASE_TAG" `
+            --platform "windows-x64" `
+            --target-triple "x86_64-pc-windows-msvc" `
+            --signing-status "unsigned-development" `
+            --commit "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Core smoke test on packaged ZIP binary
+        shell: pwsh
+        run: |
+          node tests/extension-dev-mcp/artifact-smoke.mjs `
+            --zip "dist\release\browseros-ext-mcp-$env:RELEASE_TAG-windows-x64.zip" `
+            --browser "$env:RUNNER_TEMP\neo\Chrome-bin\chrome.exe" `
+            --out-dir "dist\release"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Full E2E acceptance on binary extracted from packaged ZIP
+        shell: pwsh
+        run: |
+          $smoke = Get-Content "dist\release\artifact-smoke.json" | ConvertFrom-Json
+          if (-not $smoke.extractedBinaryPath) { throw 'artifact-smoke did not record extractedBinaryPath' }
+          node tests/extension-dev-mcp/run-all.mjs `
+            --binary "$($smoke.extractedBinaryPath)" `
+            --browser "$env:RUNNER_TEMP\neo\Chrome-bin\chrome.exe" `
+            --label "ci-release" `
+            --out-dir "dist\release"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/extension-dev-mcp/package-release.mjs --checksums-only --out-dir "dist\release"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate release notes from real test results
+        shell: pwsh
+        run: |
+          $env:GH_PRERELEASE = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { "${{ inputs.prerelease }}" } else { 'true' }
+          node tests/extension-dev-mcp/generate-release-notes.mjs "dist\release" "$env:RELEASE_TAG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload CI build artifacts for inspection
+        uses: actions/upload-artifact@v7
+        with:
+          name: browseros-ext-mcp-${{ env.RELEASE_TAG }}-windows-x64
+          path: |
+            dist/release/*.zip
+            dist/release/SHA256SUMS.txt
+            dist/release/sbom.cyclonedx.json
+            dist/release/artifact-metadata.json
+            dist/release/RELEASE_NOTES.md
+            dist/release/test-report-*.json
+            dist/release/test-report-*.md
+            dist/release/artifact-smoke.json
+          retention-days: 14
+
+      - name: Publish verified GitHub release (never to upstream)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $prerelease = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { "${{ inputs.prerelease }}" } else { 'true' }
+          $report = 'test-report-ci-release.json'
+          node tests/extension-dev-mcp/publish-release.mjs `
+            --tag "$env:RELEASE_TAG" `
+            --dir "dist\release" `
+            --repo "${{ github.repository }}" `
+            --commit "$env:GITHUB_SHA" `
+            --report "$report" `
+            --prerelease "$prerelease"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content "dist\release\published-release.json"

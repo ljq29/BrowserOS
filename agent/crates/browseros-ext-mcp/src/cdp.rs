@@ -101,6 +101,7 @@ pub struct CdpManager {
     session_targets: RwLock<HashMap<String, String>>,
     attach_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     domains_ready: Mutex<HashSet<String>>,
+    session_tokens: Mutex<HashMap<String, CancellationToken>>,
     targets_cache: RwLock<Vec<Value>>,
     contexts: Mutex<HashMap<String, HashMap<i64, Value>>>,
     console: Mutex<BoundedEntries>,
@@ -143,6 +144,8 @@ impl CdpManager {
                 .arg("--disable-backgrounding-occluded-windows")
                 .arg("--disable-renderer-backgrounding")
                 .arg("--enable-unsafe-extension-debugging")
+                .arg("--disable-browseros-server")
+                .arg("--disable-browseros-server-updater")
                 .arg("--no-default-browser-check")
                 .arg("--disable-breakpad");
             if config.no_sandbox {
@@ -215,6 +218,7 @@ impl CdpManager {
             session_targets: RwLock::new(HashMap::new()),
             attach_locks: Mutex::new(HashMap::new()),
             domains_ready: Mutex::new(HashSet::new()),
+            session_tokens: Mutex::new(HashMap::new()),
             targets_cache: RwLock::new(Vec::new()),
             contexts: Mutex::new(HashMap::new()),
             console: Mutex::new(BoundedEntries::new(CONSOLE_CAPACITY)),
@@ -405,8 +409,28 @@ impl CdpManager {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .clear();
                             lock(&manager.domains_ready).clear();
+                            let mut tokens = lock(&manager.session_tokens);
+                            for (_, t) in tokens.drain() {
+                                t.cancel();
+                            }
                         }
                         if let Ok(infos) = manager.refresh_targets().await {
+                            let live_ids: HashSet<String> = infos
+                                .iter()
+                                .filter_map(|t| t.get("targetId").and_then(Value::as_str).map(str::to_string))
+                                .collect();
+                            let stale_targets: Vec<String> = manager
+                                .sessions
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .values()
+                                .filter(|e| !live_ids.contains(&e.target_id))
+                                .map(|e| e.target_id.clone())
+                                .collect();
+                            for tid in stale_targets {
+                                manager.remove_session_by_target(&tid);
+                                manager.mark_worker_stopped(&tid);
+                            }
                             manager.attach_all_service_workers(&infos).await;
                         }
                     }
@@ -432,10 +456,20 @@ impl CdpManager {
         method: &str,
         params: Value,
     ) -> anyhow::Result<Value> {
-        self.client
-            .send(method, params, Some(session_id))
-            .await
-            .map_err(anyhow::Error::from)
+        let cancel = lock(&self.session_tokens).get(&session_id.0).cloned();
+        match cancel {
+            Some(token) => {
+                tokio::select! {
+                    _ = token.cancelled() => Err(anyhow::anyhow!("session closed or worker restarted before command reply (session={})", session_id.0)),
+                    r = self.client.send(method, params, Some(session_id)) => r.map_err(anyhow::Error::from),
+                }
+            }
+            None => self
+                .client
+                .send(method, params, Some(session_id))
+                .await
+                .map_err(anyhow::Error::from),
+        }
     }
 
     pub async fn refresh_targets(&self) -> anyhow::Result<Vec<Value>> {
@@ -553,6 +587,7 @@ impl CdpManager {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.0.clone(), target_id.to_string());
+        lock(&self.session_tokens).insert(session_id.0.clone(), CancellationToken::new());
 
         self.enable_base_domains(&entry).await;
         Ok(entry)
@@ -769,15 +804,34 @@ impl CdpManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(target_id);
         if let Some(entry) = removed {
+            let sid = entry.session_id.0.clone();
+            if let Some(tok) = lock(&self.session_tokens).remove(&sid) {
+                tok.cancel();
+            }
             self.session_targets
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&entry.session_id.0);
-            lock(&self.contexts).remove(&entry.session_id.0);
+                .remove(&sid);
+            lock(&self.contexts).remove(&sid);
+            // Chrome does not always emit Target.detachedFromTarget when an MV3 worker is stopped;
+            // explicitly detach so zombie sessions stop receiving Network/Runtime events.
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let client = self.client.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        client.send("Target.detachFromTarget", json!({"sessionId": sid}), None),
+                    )
+                    .await;
+                });
+            }
         }
     }
 
     fn remove_session_by_session_id(&self, session_id: &str) {
+        if let Some(tok) = lock(&self.session_tokens).remove(session_id) {
+            tok.cancel();
+        }
         let target_id = self
             .session_targets
             .write()
@@ -1041,6 +1095,12 @@ impl CdpManager {
 
     pub async fn shutdown(&self) {
         self.cancel.cancel();
+        {
+            let mut tokens = lock(&self.session_tokens);
+            for (_, t) in tokens.drain() {
+                t.cancel();
+            }
+        }
         let mut child_guard = self.child.lock().await;
         if let Some(child) = child_guard.as_mut() {
             let _ = child.kill().await;
