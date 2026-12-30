@@ -42,7 +42,7 @@ jobs:
       - name: Install pinned Rust 1.101.0 toolchain
         shell: pwsh
         run: |
-          rustup toolchain install 1.101.0 --profile minimal --no-self-update
+          rustup toolchain install 1.101.0 --profile minimal --no-self-update --component rustfmt --component clippy
           rustup default 1.101.0
           rustc --version
           cargo --version
@@ -51,6 +51,12 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: '22'
+
+      - name: Setup Python for independent ZIP verification tests
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
 
       - name: Install Bun 1.4.2 and frozen workspace dependencies (official MCP clients)
         working-directory: agent
