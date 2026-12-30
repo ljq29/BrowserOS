@@ -153,6 +153,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload CI build artifacts for inspection
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: browseros-ext-mcp-${{ env.RELEASE_TAG }}-windows-x64

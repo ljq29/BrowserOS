@@ -890,24 +890,6 @@ impl DiagService {
             .cdp
             .client
             .events_targeted("HeapProfiler.addHeapSnapshotChunk");
-        let sid_for_filter = entry.session_id.clone();
-        let chunks = Arc::new(Mutex::new(Vec::<String>::new()));
-        let chunks_inner = chunks.clone();
-        let cancel = self.cancel.child_token();
-        let collector = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    ev = chunks_rx.recv() => {
-                        let Some(ev) = ev else { break; };
-                        if ev.session_id.as_ref() == Some(&sid_for_filter)
-                            && let Some(chunk) = ev.params.get("chunk").and_then(Value::as_str) {
-                                lock(&chunks_inner).push(chunk.to_string());
-                            }
-                    }
-                }
-            }
-        });
 
         self.cdp
             .send_session(&entry.session_id, "HeapProfiler.enable", json!({}))
@@ -915,24 +897,42 @@ impl DiagService {
             .map_err(|e| {
                 ToolError::from_anyhow("HeapProfiler.enable failed", &e, &self.cdp.redactor)
             })?;
-        let take_res = tokio::time::timeout(
+
+        // Drive takeHeapSnapshot and chunk reception in a single task so chunks queued before
+        // the command reply are never lost by aborting a background reader.
+        let mut chunks: Vec<String> = Vec::new();
+        let mut take_fut = Box::pin(tokio::time::timeout(
             Duration::from_secs(60),
             self.cdp.send_session(
                 &entry.session_id,
                 "HeapProfiler.takeHeapSnapshot",
                 json!({"reportProgress": false}),
             ),
-        )
-        .await;
-        collector.abort();
-        let mut bytes = Vec::new();
-        {
-            let mut c = lock(&chunks);
-            for chunk in c.drain(..) {
-                bytes.extend_from_slice(chunk.as_bytes());
+        ));
+        let take_outcome = loop {
+            tokio::select! {
+                biased;
+                maybe_chunk = chunks_rx.recv() => {
+                    if let Some(ev) = maybe_chunk
+                        && ev.session_id.as_ref() == Some(&entry.session_id)
+                            && let Some(chunk) = ev.params.get("chunk").and_then(Value::as_str) {
+                                chunks.push(chunk.to_string());
+                            }
+                }
+                res = &mut take_fut => {
+                    break res;
+                }
+            }
+        };
+        while let Ok(ev) = chunks_rx.try_recv() {
+            if ev.session_id.as_ref() == Some(&entry.session_id)
+                && let Some(chunk) = ev.params.get("chunk").and_then(Value::as_str)
+            {
+                chunks.push(chunk.to_string());
             }
         }
-        match take_res {
+
+        match take_outcome {
             Err(_) => return Err(ToolError::timeout("extension_heap_snapshot", 60_000)),
             Ok(Err(err)) => {
                 return Err(ToolError::from_anyhow(
@@ -942,6 +942,10 @@ impl DiagService {
                 ));
             }
             Ok(Ok(_)) => {}
+        }
+        let mut bytes = Vec::new();
+        for chunk in chunks {
+            bytes.extend_from_slice(chunk.as_bytes());
         }
         if bytes.len() < 20 {
             return Err(ToolError::new(

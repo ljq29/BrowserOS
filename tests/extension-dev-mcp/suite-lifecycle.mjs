@@ -133,6 +133,7 @@ export async function runLifecycleSuite(ctx, test) {
     assert(embeddedZip.length === fs.statSync(p2.zipPath).size, 'CRX embedded ZIP length mismatch');
 
     const outsideKey = path.join(repoRoot, '.tmp-dev', `outside-key-${crypto.randomBytes(4).toString('hex')}.pem`);
+    fs.mkdirSync(path.dirname(outsideKey), { recursive: true });
     fs.copyFileSync(keyPath, outsideKey);
     let outsideRejected = false;
     try {
