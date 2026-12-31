@@ -5,8 +5,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 
 const sha256Hex = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 
-function gh(args, { allowFail = false } = {}) {
-  const r = spawnSync('gh', args, { encoding: 'utf8', env: process.env });
+function gh(args, { allowFail = false, cwd = undefined } = {}) {
+  const r = spawnSync('gh', args, { encoding: 'utf8', env: process.env, cwd });
   if (r.status !== 0) {
     if (allowFail) return null;
     throw new Error(`gh ${args.join(' ')} failed (code ${r.status}): ${(r.stderr || r.stdout || '').slice(0, 800)}`);
@@ -25,6 +25,8 @@ function main() {
   const commit = opts.commit || process.env.GITHUB_SHA;
   const reportFile = opts.report || 'test-report-ci-release.json';
   const prerelease = (opts.prerelease ?? 'true') !== 'false';
+  const manifestPath = path.join(dir, 'assembled-assets.json');
+  const isMulti = fs.existsSync(manifestPath);
 
   if (!repo) throw new Error('repo is required (or set GITHUB_REPOSITORY)');
   // Hard safety guard: this workflow/package must never publish to upstream browseros-ai/BrowserOS.
@@ -33,11 +35,22 @@ function main() {
   }
   if (!commit) throw new Error('commit sha required (or set GITHUB_SHA)');
 
-  const reportPath = path.join(dir, reportFile);
-  if (!fs.existsSync(reportPath)) throw new Error(`Required test report missing: ${reportPath}`);
-  const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
-  if (report.failed !== 0 || report.total === 0 || report.passed !== report.total) {
-    throw new Error(`Refusing to release: tests are not all green (${report.passed}/${report.total}, failed=${report.failed})`);
+  if (!isMulti) {
+    const reportPath = path.join(dir, reportFile);
+    if (!fs.existsSync(reportPath)) throw new Error(`Required test report missing: ${reportPath}`);
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    if (report.failed !== 0 || report.total === 0 || report.passed !== report.total) {
+      throw new Error(`Refusing to release: tests are not all green (${report.passed}/${report.total}, failed=${report.failed})`);
+    }
+  } else {
+    const summaryPath = path.join(dir, 'assembly-summary.json');
+    if (!fs.existsSync(summaryPath)) throw new Error('assembly-summary.json missing for multi-platform release');
+    const summary = JSON.parse(fs.readFileSync(summaryPath, 'utf8'));
+    for (const p of summary.platforms || []) {
+      if (p.e2eTotal === 0 || p.e2ePassed !== p.e2eTotal) {
+        throw new Error(`Refusing multi-platform release: platform ${p.platform} tests not all green`);
+      }
+    }
   }
 
   // Verify SHA256SUMS entries against actual files on disk before upload.
@@ -53,16 +66,26 @@ function main() {
     if (actual !== m[1]) throw new Error(`Checksum mismatch for ${m[2]}: expected ${m[1]}, got ${actual}`);
   }
 
-  const zipFiles = fs.readdirSync(dir).filter((f) => f.endsWith('.zip'));
-  if (zipFiles.length !== 1) throw new Error(`Expected exactly one release zip in ${dir}, found ${zipFiles.join(', ')}`);
-  const assets = [
-    path.join(dir, zipFiles[0]),
-    sumsPath,
-    path.join(dir, 'sbom.cyclonedx.json'),
-    path.join(dir, 'artifact-metadata.json'),
-    reportPath,
-    path.join(dir, reportFile.replace(/\.json$/, '.md')),
-  ];
+  const notesPath = path.join(dir, 'RELEASE_NOTES.md');
+  let assetNames;
+  if (isMulti) {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assetNames = manifest.assets;
+    const zipCount = assetNames.filter((f) => f.endsWith('.zip')).length;
+    if (zipCount < 2) throw new Error(`Expected multiple release zips in manifest, got ${zipCount}`);
+  } else {
+    const zipFiles = fs.readdirSync(dir).filter((f) => f.endsWith('.zip'));
+    if (zipFiles.length !== 1) throw new Error(`Expected exactly one release zip in ${dir}, found ${zipFiles.join(', ')}`);
+    assetNames = [
+      zipFiles[0],
+      'SHA256SUMS.txt',
+      'sbom.cyclonedx.json',
+      'artifact-metadata.json',
+      reportFile,
+      reportFile.replace(/\.json$/, '.md'),
+    ];
+  }
+  const assets = assetNames.map((n) => path.join(dir, path.basename(n)));
   for (const a of assets) {
     if (!fs.existsSync(a) || fs.statSync(a).size === 0) throw new Error(`Asset missing or empty: ${a}`);
   }
@@ -83,31 +106,28 @@ function main() {
 
   const existingRelease = gh(['release', 'view', tag, '--repo', repo, '--json', 'url,isDraft,tagName'], { allowFail: true });
   const title = opts.title || `BrowserOS Extension Dev MCP ${tag}`;
-  const notesPath = path.join(dir, 'RELEASE_NOTES.md');
+  const assetBaseNames = assets.map((a) => path.basename(a));
 
   if (existingRelease) {
-    const editArgs = ['release', 'edit', tag, '--repo', repo, '--title', title, '--notes-file', notesPath];
+    const editArgs = ['release', 'edit', tag, '--repo', repo, '--title', title, '--notes-file', 'RELEASE_NOTES.md'];
     if (prerelease) editArgs.push('--prerelease');
-    gh(editArgs);
-    gh(['release', 'upload', tag, '--repo', repo, '--clobber', ...assets]);
-    if (!prerelease) {
-      // keep as normal release if prerelease=false
-    }
+    gh(editArgs, { cwd: dir });
+    gh(['release', 'upload', tag, '--repo', repo, '--clobber', ...assetBaseNames], { cwd: dir });
     const publishArgs = ['release', 'edit', tag, '--repo', repo, '--draft=false'];
     if (prerelease) publishArgs.push('--prerelease');
-    gh(publishArgs);
+    gh(publishArgs, { cwd: dir });
   } else {
     const createArgs = [
       'release', 'create', tag,
       '--repo', repo,
       '--title', title,
-      '--notes-file', notesPath,
+      '--notes-file', 'RELEASE_NOTES.md',
       '--target', commit,
       '--draft=false',
     ];
     if (prerelease) createArgs.push('--prerelease');
-    createArgs.push(...assets);
-    gh(createArgs);
+    createArgs.push(...assetBaseNames);
+    gh(createArgs, { cwd: dir });
   }
 
   const viewRaw = gh([
@@ -116,7 +136,7 @@ function main() {
   ]);
   const view = JSON.parse(viewRaw);
   if (view.isDraft !== false) throw new Error(`Release is still draft after publish: ${JSON.stringify(view)}`);
-  if (view.assets.length < assets.length) throw new Error(`Expected ${assets.length} assets on release, found ${view.assets.length}`);
+  if (view.assets.length < assets.length) throw new Error(`Expected at least ${assets.length} assets on release, found ${view.assets.length}`);
   for (const a of view.assets) {
     if (!a.size || a.size <= 0) throw new Error(`Uploaded asset has zero size on GitHub: ${a.name}`);
   }

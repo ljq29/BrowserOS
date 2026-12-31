@@ -147,12 +147,23 @@ export function getProcessStats(pid) {
       ['-NoProfile', '-Command', `(Get-Process -Id ${pid}).WorkingSet64.ToString() + ',' + (Get-Process -Id ${pid}).HandleCount.ToString()`],
       { encoding: 'utf8', timeout: 15000 },
     ).trim();
-    const [rss, handles] = out.split(',').map((s) => Number(s.trim()));
+    const [rss, handles] = out.split(',').map((x) => Number(x.trim()));
     return { rssBytes: rss, handles };
   }
-  const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
-  const m = status.match(/VmRSS:\s+(\d+)\s+kB/);
-  return { rssBytes: m ? Number(m[1]) * 1024 : 0, handles: -1 };
+  if (process.platform === 'linux') {
+    const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+    const m = status.match(/VmRSS:\s+(\d+)\s+kB/);
+    let handles = -1;
+    try { handles = fs.readdirSync(`/proc/${pid}/fd`).length; } catch {}
+    return { rssBytes: m ? Number(m[1]) * 1024 : 0, handles };
+  }
+  const rssOut = execFileSync('ps', ['-o', 'rss=', '-p', String(pid)], { encoding: 'utf8', timeout: 15000 }).trim();
+  let handles = -1;
+  try {
+    const out = execFileSync('lsof', ['-p', String(pid), '-F', 'f'], { encoding: 'utf8', timeout: 20000 });
+    handles = out.split('\n').filter((l) => l.startsWith('f')).length;
+  } catch {}
+  return { rssBytes: Number(rssOut || 0) * 1024, handles };
 }
 
 export async function launchBrowser({ browserExe, profileDir, port, headless = true, noSandbox = true }) {
@@ -285,7 +296,7 @@ export async function startMcpServer({
 
   await waitFor(
     async () => {
-      if (proc.exitCode !== null) return false;
+      if (proc.exitCode !== null || proc.signalCode !== null) return false;
       try {
         const r = await fetch(`${baseUrl}/healthz`);
         return r.status === 200;
@@ -307,22 +318,22 @@ export async function startMcpServer({
     stdoutPath,
     readStderr: () => (fs.existsSync(stderrPath) ? fs.readFileSync(stderrPath, 'utf8') : ''),
     async stop({ timeoutMs = 8000 } = {}) {
-      if (proc.exitCode !== null) return proc.exitCode;
-      if (process.platform === 'win32') {
+      if (proc.exitCode !== null || proc.signalCode !== null) return proc.exitCode;
+      if (process.platform === "win32") {
         try {
-          execFileSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+          execFileSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { stdio: "ignore" });
         } catch {
-          try {
-            proc.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
+          try { proc.kill("SIGKILL"); } catch {}
         }
       } else {
-        proc.kill('SIGTERM');
+        try { proc.kill("SIGTERM"); } catch {}
       }
       const deadline = Date.now() + timeoutMs;
-      while (proc.exitCode === null && Date.now() < deadline) await sleep(100);
+      while (proc.exitCode === null && proc.signalCode === null && Date.now() < deadline) await sleep(100);
+      if (proc.exitCode === null && proc.signalCode === null && process.platform !== "win32") {
+        try { proc.kill("SIGKILL"); } catch {}
+        await sleep(200);
+      }
       return proc.exitCode;
     },
   };

@@ -103,8 +103,9 @@ async function main() {
   fs.rmSync(extractDir, { recursive: true, force: true });
   fs.mkdirSync(extractDir, { recursive: true });
   const files = extractZip(zipPath, extractDir);
+  const binaryName = files.includes('browseros-ext-mcp.exe') ? 'browseros-ext-mcp.exe' : 'browseros-ext-mcp';
   for (const required of [
-    'browseros-ext-mcp.exe',
+    binaryName,
     'README.md',
     'client-config.example.json',
     'LICENSE',
@@ -115,7 +116,8 @@ async function main() {
     assert(files.includes(required), `ZIP missing required file ${required}`);
   }
 
-  const extractedBinaryPath = path.join(extractDir, 'browseros-ext-mcp.exe');
+  const extractedBinaryPath = path.join(extractDir, binaryName);
+  if (process.platform !== 'win32') fs.chmodSync(extractedBinaryPath, 0o755);
   const meta = JSON.parse(fs.readFileSync(path.join(extractDir, 'artifact-metadata.json'), 'utf8'));
   const verOutput = execVersion(extractedBinaryPath);
   assert(verOutput.includes(meta.version), `binary --version (${verOutput}) != metadata version (${meta.version})`);
@@ -269,7 +271,7 @@ async function main() {
     binarySha256Verified: actualBinSha,
     signingStatus: meta.signingStatus,
     platform: `${process.platform}-${process.arch}`,
-    browserVersion: browser ? 'BrowserOS neo Chromium (see binary)' : null,
+    browserVersion: browser?.versionInfo?.Browser || null,
     durationMs: Date.now() - startedMs,
     passed: true,
     checks: smokeChecks,

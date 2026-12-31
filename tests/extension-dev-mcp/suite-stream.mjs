@@ -274,7 +274,9 @@ export async function runStreamSuite(ctx, test) {
       const afterStats = getProcessStats(server.pid);
       const handleDelta = afterStats.handles - beforeStats.handles;
       const rssDelta = afterStats.rssBytes - beforeStats.rssBytes;
-      assert(handleDelta < 300, `handle count grew by ${handleDelta} over 20 start/stop cycles`);
+      if (beforeStats.handles >= 0 && afterStats.handles >= 0) {
+        assert(handleDelta < 300, `handle count grew by ${handleDelta} over 20 start/stop cycles`);
+      }
       assert(rssDelta < 150 * 1024 * 1024, `RSS grew by ${(rssDelta / 1048576).toFixed(1)} MiB over 20 start/stop cycles`);
 
       return {

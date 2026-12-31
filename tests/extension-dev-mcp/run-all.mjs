@@ -38,7 +38,7 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv);
 const label = args.label || 'dev';
-const binary = path.resolve(args.binary || path.join(repoRoot, 'agent/target/debug/browseros-ext-mcp.exe'));
+const binary = path.resolve(args.binary || path.join(repoRoot, 'agent/target/debug', process.platform === 'win32' ? 'browseros-ext-mcp.exe' : 'browseros-ext-mcp'));
 const browserExe = path.resolve(args.browser || process.env.BROWSEROS_TEST_BINARY || path.join(repoRoot, '.tmp-dev/Chrome-bin/chrome.exe'));
 const outDir = path.resolve(args['out-dir'] || path.join(repoRoot, 'dist/release'));
 const suitesFilter = args.suites ? new Set(String(args.suites).split(',')) : null;
@@ -202,6 +202,7 @@ try {
       '--enable-unsafe-extension-debugging',
     ],
     binaryPath: binary,
+    binaryTargetTriple: args['target-triple'] || null,
     binarySha256: crypto.createHash('sha256').update(fs.readFileSync(binary)).digest('hex'),
     startedAt: startedAtIso,
     durationMs: Date.now() - suiteStartMs,

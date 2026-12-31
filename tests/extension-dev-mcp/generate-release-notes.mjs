@@ -7,6 +7,115 @@ const tag = process.argv[3] || 'v0.1.0-ext-dev.0';
 const version = tag.replace(/^v/, '');
 const repo = process.env.GITHUB_REPOSITORY || 'ljq29/BrowserOS';
 
+const assemblyPath = path.join(dir, 'assembly-summary.json');
+if (fs.existsSync(assemblyPath)) {
+  const assembly = JSON.parse(fs.readFileSync(assemblyPath, 'utf8'));
+  const sums = fs.existsSync(path.join(dir, 'SHA256SUMS.txt'))
+    ? fs.readFileSync(path.join(dir, 'SHA256SUMS.txt'), 'utf8')
+    : '';
+  const rows = assembly.platforms.map((p) => {
+    const s = p.stream;
+    return `| \`${p.platform}\` | \`${p.targetTriple}\`${p.peMachine ? ` (${p.peMachine})` : ''} | ${p.testPlatform} | ${p.browserVersion} | ${p.e2ePassed}/${p.e2eTotal} PASS | ${s.firstFrameMjpegHeaderMs} ms | ${s.mjpegAvgFps} fps |`;
+  }).join('\n');
+  const detailBlocks = assembly.platforms.map((p) => {
+    const s = p.stream;
+    return `### \`${p.platform}\`
+- ZIP：\`${p.zipName}\`（${p.zipSizeBytes} 字节），SHA256 \`${p.zipSha256}\`
+- 二进制 SHA256：\`${p.binarySha256}\`；签名状态：\`${p.signingStatus}\`（未签名开发构建）
+- 测试运行环境：\`${p.testPlatform}\`；浏览器：\`${p.browserVersion}\`；MCP 现代协议协商：\`${p.modernProtocol}\`；完整 E2E：\`${p.e2ePassed}/${p.e2eTotal}\`（耗时 ${(p.e2eDurationMs / 1000).toFixed(1)}s）
+- 实时流首帧（ms）：MJPEG Header \`${s.firstFrameMjpegHeaderMs}\`、MJPEG Query \`${s.firstFrameMjpegQueryMs}\`、WS Query \`${s.firstFrameWsQueryMs}\`
+- 30 秒连续流：MJPEG Header \`${s.mjpegAvgFps}\` fps（${s.mjpegFrames} 帧），WS Query \`${s.wsAvgFps}\` fps（${s.wsFrames} 帧）；最大帧间隔 \`${JSON.stringify(s.maxGapMs)}\`；画面唯一哈希占比 MJPEG \`${s.mjpegUniqueRatio}\` / WS \`${s.wsUniqueRatio}\`
+- 慢客户端停读 8s：健康流收到 \`${s.slowClientHealthyFrames}\` 帧、最大间隔 \`${s.slowClientMaxGapMs}\` ms、服务端 RSS 增量 \`${s.slowClientRssGrowthBytes}\` 字节
+- 连续 20 次 start/stop：残留流 \`${s.cycles20ResidualStreams}\`、句柄增量 \`${s.cycles20HandleDelta}\`、RSS 增量 \`${s.cycles20RssDeltaBytes}\` 字节
+- MV3 Worker 重启：在途命令 \`${p.restart.inFlightSettleMs}\` ms 内明确返回，generation \`${p.restart.oldGeneration}\` → \`${p.restart.newGeneration}\`
+- 附件报告：\`test-report-ci-release-${p.platform}.json/.md\`、\`artifact-smoke-${p.platform}.json/.md\`、\`sbom.cyclonedx-${p.platform}.json\`、\`artifact-metadata-${p.platform}.json\``;
+  }).join('\n\n');
+
+  const notes = `# BrowserOS Extension Dev MCP ${tag}
+
+BrowserOS neo / Chromium MV3 扩展开发专用 Streamable HTTP MCP 服务与实时调试视频流。本 Release 由 GitHub Actions 多平台矩阵构建，**只有对应平台完整测试全部通过后才会上传发布**。
+
+## 发布信息
+
+- 版本：\`${assembly.version}\`
+- Tag：\`${tag}\`
+- Commit：\`${assembly.commitSha || process.env.GITHUB_SHA || 'unknown'}\`
+- 仓库：\`${repo}\`
+- 签名状态：**\`unsigned-development\`**（开发构建，未使用 Authenticode / Apple Developer ID / GPG 证书签名，不冒充官方正式签名版本）
+- Release 类型：公开发布的 Pre-release（\`draft=false\`, \`prerelease=true\`）${process.env.GH_PRERELEASE === 'false' ? '（本次运行显式 prerelease=false）' : ''}
+
+## 平台矩阵与实测结果（全部为构建 ZIP 解压后的真实二进制测试）
+
+| 发布平台 | Rust target triple | 测试运行环境 | 测试浏览器 | 完整 E2E | MJPEG 首帧 | 30s MJPEG 均帧率 |
+| --- | --- | --- | --- | --- | --- | --- |
+${rows}
+
+> 浏览器说明：\`windows-x64\` 使用官方 BrowserOS neo \`0.54.0.7\` 解压浏览器验收；其余平台使用 Chrome for Testing \`159.0.8154.112\`（下载后已做固定 SHA256 校验）验收。测试均使用 \`--headless=new --no-sandbox --enable-unsafe-extension-debugging\` 和隔离临时 Profile。
+
+## 各平台详细指标
+
+${detailBlocks}
+
+## 功能与协议摘要
+
+- 32 个 MV3 扩展开发/调试 MCP 工具（scaffold、validate、build、watch、package、install/list/reload/trigger/uninstall/open_page、list_targets、evaluate、console/exception、send_message、storage、network、metrics、trace、heap、stream/snapshot/latest_frame）。
+- Streamable HTTP MCP \`POST /mcp\`：官方 \`rmcp 3.2\` SDK；\`2026-07-28\`（\`server/discover\`、无会话模式、\`Mcp-Method\` 头）+ 兼容 \`2025-11-25\`（\`initialize\`、\`Mcp-Session-Id\`、GET SSE、DELETE）。
+- \`GET /healthz\` 无需鉴权且只返回 \`{"status":"ok"}\`。
+- 受 Token 保护的媒体端点：\`/v1/streams/{id}/mjpeg\`（\`multipart/x-mixed-replace\`）、\`/v1/streams/{id}/frames\`（WebSocket JSON 帧）、\`/v1/streams/{id}/latest.jpg\`。
+- 鉴权同时支持 \`Authorization: Bearer <token>\` 与 \`?token=<token>\`（常量时间摘要比较，不一致或缺失返回 401；只读模式权限不足返回 403 \`FORBIDDEN\`；Token 仅从环境变量 \`BROWSEROS_EXT_MCP_TOKEN\` 读取，无默认值）。**普通 MCP 请求请使用 Header；Query Token 可能进入 URL 历史与代理日志，仅建议用于无法设置 Header 的图像/视频客户端。**
+- 零 Chromium C++ 补丁：纯外层 Rust 服务复用 workspace \`browseros-cdp\`，标准 CDP \`Extensions\`/\`Target\`/\`Runtime\`/\`Network\`/\`Tracing\`/\`Performance\`/\`HeapProfiler\`/\`Page\` 域。
+
+## ZIP 包内容与解压运行
+
+每个 ZIP 包含：二进制（Windows 为 \`browseros-ext-mcp.exe\`，Linux/macOS 为 \`browseros-ext-mcp\`，包内已带 \`0755\` 执行权限；若手动解压丢失权限请执行 \`chmod +x browseros-ext-mcp\`）、\`README.md\`（完整 API/安全配置/curl/官方 SDK 示例文档）、\`client-config.example.json\`、\`LICENSE\`、\`THIRD_PARTY_NOTICES.md\`、\`artifact-metadata.json\`、\`sbom.cyclonedx.json\`。
+
+\`\`\`bash
+export BROWSEROS_EXT_MCP_TOKEN="<本地生成的随机 Token，至少 16 字符>"
+# 连接已开启 --remote-debugging-port=9222 与 --enable-unsafe-extension-debugging 的隔离开发浏览器：
+./browseros-ext-mcp --port 8788 --cdp-port 9222 --authorized-dir /path/to/your/extensions
+\`\`\`
+
+MCP 客户端 JSON 示例：
+
+\`\`\`json
+{
+  "mcpServers": {
+    "browseros-ext-dev": {
+      "type": "http",
+      "url": "http://127.0.0.1:8788/mcp",
+      "headers": { "Authorization": "Bearer <本地 Token>" }
+    }
+  }
+}
+\`\`\`
+
+## 已知限制
+
+- 本次仅声明矩阵中列出的 5 个目标已构建并实测；其他架构（如 Windows ARM64、Linux ARM64）未构建验证。
+- Windows 32 位（\`windows-x86\`）二进制在 x64 Windows runner 上通过 WOW64 原生运行完整 E2E（浏览器进程为 x64）。
+- Side panel 的打开受浏览器 UI 用户手势限制；\`extension_open_page\` 对 \`side_panel\` 以普通扩展页打开并返回 \`uiConstraint\` 说明。
+- Content script 不是独立 CDP Target，而是宿主页面 Target 下的 isolated-world \`contextId\`；content script 视频通过宿主页面 \`targetId\` 捕获。
+- MV3 Service Worker 空闲后真实休眠；服务按 \`extensionId + generation\` 追踪并自动重附，绝不伪造永久活跃。Worker 无 \`Performance\` 域 LCP/CLS，改用 \`Runtime.getHeapUsage\` 与真实 CPU/定时器探针。
+- Chrome for Testing 上非 BrowserOS 专有开关（如 \`--disable-browseros-server\`）会被忽略，扩展安装/重载等 CDP \`Extensions\` 域行为已实测一致。
+- MJPEG 只有视频、不支持音频；无可视表面的 Service Worker/offscreen 返回 \`NON_VISUAL_TARGET\`。
+- CRX3 默认不签名；只有显式提供授权目录内私钥且本机有 OpenSSL 时才生成（openssl RSA-PSS）。
+
+## 校验和（SHA256）
+
+\`\`\`text
+${sums.trim()}
+\`\`\`
+
+## 回滚方式
+
+1. 删除本 Pre-release 与 tag（\`gh release delete ${tag} -R ${repo}\`、\`git push origin :refs/tags/${tag}\`）。
+2. 本服务不修改 Chromium 二进制或系统设置。关闭服务进程即停止 \`/mcp\`、MJPEG 与 WebSocket 端口并断开 CDP；调用 \`extension_uninstall\` 可卸载测试扩展。
+`;
+  fs.writeFileSync(path.join(dir, 'RELEASE_NOTES.md'), notes);
+  console.log(`Wrote multi-platform ${path.join(dir, 'RELEASE_NOTES.md')}`);
+  process.exit(0);
+}
+
 const meta = JSON.parse(fs.readFileSync(path.join(dir, 'artifact-metadata.json'), 'utf8'));
 const reportCandidates = fs.readdirSync(dir).filter((f) => f.startsWith('test-report-') && f.endsWith('.json'));
 const preferred = reportCandidates.includes('test-report-ci-release.json')

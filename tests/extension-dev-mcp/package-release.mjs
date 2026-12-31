@@ -52,7 +52,8 @@ export function writeZipEntries(entries, zipPath) {
 
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014b50, 0);
-    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE((3 << 8) | 20, 4);
+    central.writeUInt32LE((((e.mode || 0o100644) << 16) >>> 0), 38);
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(0x0800, 8);
     central.writeUInt16LE(8, 10);
@@ -167,6 +168,7 @@ function main() {
   const version = versionTag.replace(/^v/, '');
   const platform = opts.platform || 'windows-x64';
   const targetTriple = opts['target-triple'] || 'x86_64-pc-windows-msvc';
+  const binaryName = platform.startsWith('windows') ? 'browseros-ext-mcp.exe' : 'browseros-ext-mcp';
   const commit = opts.commit || execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).trim();
 
   if (!fs.existsSync(exePath)) throw new Error(`Built executable not found: ${exePath}`);
@@ -210,19 +212,32 @@ function main() {
     '',
   ].join('\n');
 
-  const exeSha = sha256Hex(fs.readFileSync(exePath));
+  const exeBuf = fs.readFileSync(exePath);
+  const exeSha = sha256Hex(exeBuf);
+  let peMachine = null;
+  if (targetTriple.includes('windows')) {
+    if (exeBuf.length < 64 || exeBuf.readUInt16LE(0) !== 0x5a4d) throw new Error('Windows binary is not a PE file');
+    const peOffset = exeBuf.readUInt32LE(0x3c);
+    const machine = exeBuf.readUInt16LE(peOffset + 4);
+    const expectedMachine = targetTriple.startsWith('i686') ? 0x014c : 0x8664;
+    if (machine !== expectedMachine) {
+      throw new Error(`PE machine 0x${machine.toString(16)} does not match target ${targetTriple} (expected 0x${expectedMachine.toString(16)})`);
+    }
+    peMachine = `0x${machine.toString(16).padStart(4, '0')}`;
+  }
   const metadata = {
+    peMachine,
     component: 'browseros-ext-mcp',
     version,
     releaseTag: versionTag,
     target: platform,
     targetTriple,
     commitSha: commit,
-    binaryName: 'browseros-ext-mcp.exe',
+    binaryName,
     binarySha256: exeSha,
     binarySizeBytes: fs.statSync(exePath).size,
     signingStatus: opts['signing-status'] || 'unsigned-development',
-    signatureNote: 'Development build; no Authenticode signing credentials were provided. Not represented as an officially signed release.',
+    signatureNote: 'Development build; unsigned (no Authenticode / Apple Developer ID / GPG signing credentials were provided). Not represented as an officially signed release.',
     protocolVersions: ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'],
     createdAt: new Date().toISOString(),
   };
@@ -230,7 +245,7 @@ function main() {
 
   const zipInfo = writeZipEntries(
     [
-      { name: 'browseros-ext-mcp.exe', data: fs.readFileSync(exePath) },
+      { name: binaryName, mode: 0o100755, data: fs.readFileSync(exePath) },
       { name: 'README.md', data: Buffer.from(readme) },
       { name: 'client-config.example.json', data: clientConfigBuf },
       { name: 'LICENSE', data: license },
