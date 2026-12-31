@@ -357,7 +357,7 @@ E2E 覆盖 A 协议、B 鉴权/安全、C 全生命周期与 watch、D MV3 Worke
 4. **Worker 重启与在途命令**：Chromium 重启 SW 时可能复用 `targetId`；逻辑 Worker 以 `extensionId + generation + sessionId` 追踪。Worker 停止时在途脚本返回明确错误（不自动重放非幂等脚本以免副作用重复），调用方可用幂等读取自行重试。服务端不阻止 MV3 空闲休眠。
 5. **Worker Performance 指标**：Chromium 不向 MV3 Worker session 暴露 `Performance` 域，因此 Worker 指标来自 `Runtime.getHeapUsage` 与实测 CPU/定时器探针，无页面 LCP/CLS。
 6. **音频与非可视 Target**：MJPEG/帧流不含音频；Service Worker、Worker 与 offscreen `background_page` 不支持视频流。
-7. **平台验证范围**：本次发版只声明实际构建与运行过测试的平台（见 Release Notes 与测试报告中的 `platform` 字段）。其他平台源码兼容但未构建验证。
+7. **平台验证范围**：GitHub Actions 矩阵构建并实测 5 个平台包：`windows-x64`（`x86_64-pc-windows-msvc`）、`windows-x86`（`i686-pc-windows-msvc` 32 位 x86，在 x64 runner 上以 WOW64 原生运行完整 E2E，PE machine 强制校验 `0x014c`）、`linux-x64`（`x86_64-unknown-linux-gnu`）、`macos-arm64`（`aarch64-apple-darwin`）与 `macos-x64`（`x86_64-apple-darwin`）。Windows 包用 BrowserOS neo `0.54.0.7` 验收，Linux/macOS 包用 Chrome for Testing `159.0.8154.112`（固定 SHA256 校验）验收。所有平台签名状态均为 `unsigned-development`；其他未列出架构未构建验证。Linux/macOS 解压包内二进制已带 `0755` 权限，若手动解压丢失权限请执行 `chmod +x browseros-ext-mcp`。
 8. **CRX 安装限制**：Chrome/BrowserOS 对商店外 CRX 安装有策略限制；扩展安装调试用 `extension_install_unpacked`，`extension_package` 生成的 CRX 用于签名与分发打包验证。
 
 ## 10. 回滚与服务关闭

@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "browseros-ext-mcp"
-version = "0.1.0-ext-dev.0"
+version = "0.1.0-ext-dev.1"
 dependencies = [
  "anyhow",
  "axum",
